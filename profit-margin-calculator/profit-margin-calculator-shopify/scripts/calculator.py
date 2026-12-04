@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """
-Amazon Profit Calculator - Core Engine
+Shopify/DTC profit calculator.
 
-Features:
-- Cost breakdown calculation
-- Profit margin calculation (gross/net)
-- Break-even analysis
-- Pricing recommendations
-- Batch calculation support
+Platform cost is payment processing (Shopify Payments by default:
+2.9% + $0.30). There is no percent-of-sale marketplace commission
+and no FBA/referral-fee schedule.
 
-Version: 1.0.0
+Version: 1.0.1
 """
 
-import json
 import csv
-from dataclasses import dataclass, field
-from typing import List, Dict, Optional
-from enum import Enum
+import json
+import math
 import sys
+from dataclasses import dataclass
+from enum import Enum
+from typing import List, Optional
 
 
 class ProfitStatus(Enum):
@@ -27,147 +25,129 @@ class ProfitStatus(Enum):
     LOSS = "loss"            # Negative margin
 
 
-# ============================================================
-# Amazon Referral Fee Rates (by category)
-# ============================================================
+# Shopify Payments online card rate used as the default (Basic plan, US).
+# Override with payment_rate and payment_fixed_fee for other plans.
+SHOPIFY_PAYMENTS_RATE = 0.029
+SHOPIFY_PAYMENTS_FIXED = 0.30
 
-REFERRAL_FEE_RATES = {
-    # Category: Rate
-    "default": 0.15,
-    "electronics": 0.08,
-    "computers": 0.08,
-    "camera": 0.08,
-    "video_games": 0.15,
-    "books": 0.15,
-    "clothing": 0.17,
-    "shoes": 0.15,
-    "jewelry": 0.20,
-    "watches": 0.15,
-    "furniture": 0.15,
-    "home": 0.15,
-    "kitchen": 0.15,
-    "beauty": 0.15,
-    "health": 0.15,
-    "grocery": 0.15,
-    "pet": 0.15,
-    "toys": 0.15,
-    "baby": 0.15,
-    "sports": 0.15,
-    "outdoors": 0.15,
-    "automotive": 0.12,
-    "industrial": 0.12,
-    "office": 0.15,
-}
+# Share of product cost treated as lost when a unit is returned
+# (restock damage or discount). Processing fee is charged separately.
+RETURN_PRODUCT_LOSS_RATIO = 0.5
 
-# FBA Fulfillment Fee Reference (simplified, based on size tier)
-FBA_FULFILLMENT_FEES = {
-    "small_standard": 3.22,      # Small standard (<1lb)
-    "large_standard_1lb": 4.75,  # Large standard (<1lb)
-    "large_standard_2lb": 5.40,  # Large standard (1-2lb)
-    "large_standard_3lb": 6.10,  # Large standard (2-3lb)
-    "small_oversize": 9.73,      # Small oversize
-    "medium_oversize": 19.05,    # Medium oversize
-    "large_oversize": 89.98,     # Large oversize
-}
-
-# Profit margin thresholds
 PROFIT_THRESHOLDS = {
-    "healthy": 0.20,    # >20%
-    "warning": 0.05,    # 5-20%
-    "danger": 0.00,     # 0-5%
+    "healthy": 0.20,
+    "warning": 0.05,
 }
 
+# Fields that used to select Amazon referral or FBA fees. Reject them
+# instead of ignoring them, so a Shopify run cannot apply those fees.
+AMAZON_FIELDS = {
+    "referral_fee_rate": "referral_fee_rate is an Amazon referral fee and is not a Shopify input.",
+    "referral_fee": "referral_fee is an Amazon referral fee and is not a Shopify input.",
+    "fba_fulfillment_fee": "fba_fulfillment_fee is an Amazon FBA fee. Use fulfillment_fee for 3PL.",
+    "fba_storage_fee": "fba_storage_fee is an Amazon FBA fee and is not a Shopify input.",
+    "fba_fee": "fba_fee is an Amazon FBA fee. Use fulfillment_fee for 3PL.",
+    "storage_fee": "storage_fee is an Amazon FBA storage fee and is not a Shopify input.",
+    "category": "category selects an Amazon referral rate and is not a Shopify input.",
+}
 
-# ============================================================
-# Data Structures
-# ============================================================
+AMAZON_CSV_COLUMNS = set(AMAZON_FIELDS)
+
+# Same order as the usage example in SKILL.md.
+DOCUMENTED_EXAMPLE = {
+    "selling_price": 49.99,
+    "ad_spend_ratio": 0.20,
+    "product_cost": 12,
+}
+
 
 @dataclass
 class ProductInput:
-    """Single product input data"""
+    """One Shopify/DTC order or unit."""
     sku: str = "SKU001"
     name: str = "Product"
-    
-    # Selling price
+
     selling_price: float = 0.0
-    
-    # Cost items
-    product_cost: float = 0.0           # Product cost (FOB)
-    shipping_cost: float = 0.0          # Inbound shipping
-    fba_fulfillment_fee: float = 0.0    # FBA fulfillment fee
-    fba_storage_fee: float = 0.0        # FBA storage fee (monthly avg)
-    
-    # Optional costs
-    ad_spend_ratio: float = 0.0         # Ad spend ratio (0-1)
-    return_rate: float = 0.0            # Return rate (0-1)
-    return_processing_fee: float = 0.0  # Return processing fee per unit
-    other_fees: float = 0.0             # Other fees
-    
-    # Platform related
-    category: str = "default"           # Category (for Referral Fee)
-    referral_fee_rate: Optional[float] = None  # Custom commission rate
-    
-    # For batch calculation
-    monthly_sales: int = 0              # Monthly sales (for fixed cost allocation)
-    fixed_costs: float = 0.0            # Fixed costs (for break-even)
+    product_cost: float = 0.0
+    shipping_cost: float = 0.0          # Inbound freight to the 3PL
+    fulfillment_fee: float = 0.0        # 3PL pick, pack, and ship
+    customer_shipping: float = 0.0      # Shipping the store pays
+
+    ad_spend_ratio: float = 0.0
+    return_rate: float = 0.0
+    return_processing_fee: float = 0.0
+    other_fees: float = 0.0
+
+    payment_rate: float = SHOPIFY_PAYMENTS_RATE
+    payment_fixed_fee: float = SHOPIFY_PAYMENTS_FIXED
+    customer_ltv: Optional[float] = None
+
+    fixed_costs: float = 0.0
 
 
 @dataclass
 class CostBreakdown:
-    """Cost breakdown"""
+    """Dollar costs for one unit. Money fields are rounded to cents."""
     selling_price: float
     product_cost: float
     shipping_cost: float
-    fba_fulfillment_fee: float
-    fba_storage_fee: float
-    referral_fee: float
+    fulfillment_fee: float
+    customer_shipping: float
+    payment_processing: float
     ad_cost: float
     return_cost: float
     other_fees: float
-    
+
     total_cost: float = 0.0
     gross_profit: float = 0.0
     net_profit: float = 0.0
     gross_margin: float = 0.0
     net_margin: float = 0.0
-    
+    max_affordable_cac: float = 0.0
+
     def __post_init__(self):
-        self.total_cost = (
-            self.product_cost +
-            self.shipping_cost +
-            self.fba_fulfillment_fee +
-            self.fba_storage_fee +
-            self.referral_fee +
-            self.ad_cost +
-            self.return_cost +
-            self.other_fees
+        self.total_cost = _cents(
+            self.product_cost
+            + self.shipping_cost
+            + self.fulfillment_fee
+            + self.customer_shipping
+            + self.payment_processing
+            + self.ad_cost
+            + self.return_cost
+            + self.other_fees
         )
-        self.gross_profit = self.selling_price - self.product_cost - self.shipping_cost - self.fba_fulfillment_fee - self.referral_fee
-        self.net_profit = self.selling_price - self.total_cost
-        self.gross_margin = self.gross_profit / self.selling_price if self.selling_price > 0 else 0
-        self.net_margin = self.net_profit / self.selling_price if self.selling_price > 0 else 0
+        # Product and fulfillment only. Payment processing and ads sit below gross profit.
+        self.gross_profit = _cents(
+            self.selling_price
+            - self.product_cost
+            - self.shipping_cost
+            - self.fulfillment_fee
+            - self.customer_shipping
+        )
+        self.net_profit = _cents(self.selling_price - self.total_cost)
+        self.gross_margin = self.gross_profit / self.selling_price if self.selling_price else 0.0
+        self.net_margin = self.net_profit / self.selling_price if self.selling_price else 0.0
+        # Contribution before advertising: the acquisition spend at which this order breaks even.
+        self.max_affordable_cac = _cents(self.net_profit + self.ad_cost)
 
 
 @dataclass
 class BreakEvenAnalysis:
-    """Break-even analysis"""
-    min_price: float              # Minimum price (break-even)
-    break_even_units: int         # Break-even units
-    safety_margin: float          # Safety margin
-    current_margin_above_min: float  # Current price above minimum
+    min_price: Optional[float]
+    break_even_units: int
+    safety_margin: Optional[float]
+    current_margin_above_min: Optional[float]
 
 
 @dataclass
 class PricingSuggestion:
-    """Pricing recommendation"""
-    target_margin: float          # Target profit margin
-    suggested_price: float        # Suggested price
-    profit_per_unit: float        # Profit per unit
+    target_margin: float
+    suggested_price: float
+    profit_per_unit: float
 
 
 @dataclass
 class AnalysisResult:
-    """Complete analysis result"""
     product: ProductInput
     cost_breakdown: CostBreakdown
     break_even: BreakEvenAnalysis
@@ -176,236 +156,302 @@ class AnalysisResult:
     summary: str
 
 
-# ============================================================
-# Core Calculation Functions
-# ============================================================
+def _cents(amount: float) -> float:
+    return round(amount, 2)
 
-def get_referral_fee_rate(category: str, custom_rate: Optional[float] = None) -> float:
-    """Get Referral Fee rate"""
-    if custom_rate is not None:
-        return custom_rate
-    return REFERRAL_FEE_RATES.get(category.lower(), REFERRAL_FEE_RATES["default"])
+
+def _uses_shopify_payments_default(product: ProductInput) -> bool:
+    return (
+        math.isclose(product.payment_rate, SHOPIFY_PAYMENTS_RATE, abs_tol=1e-9)
+        and math.isclose(product.payment_fixed_fee, SHOPIFY_PAYMENTS_FIXED, abs_tol=1e-9)
+    )
+
+
+def format_percent(rate: float) -> str:
+    text = f"{rate * 100:.2f}".rstrip("0").rstrip(".")
+    return f"{text}%"
+
+
+def return_cost_amount(product: ProductInput) -> float:
+    return product.return_rate * (
+        product.return_processing_fee + product.product_cost * RETURN_PRODUCT_LOSS_RATIO
+    )
+
+
+def price_independent_cost(product: ProductInput) -> float:
+    """Costs that do not grow with selling price, including the fixed payment fee."""
+    return (
+        product.product_cost
+        + product.shipping_cost
+        + product.fulfillment_fee
+        + product.customer_shipping
+        + product.payment_fixed_fee
+        + return_cost_amount(product)
+        + product.other_fees
+    )
+
+
+def percent_of_price_rates(product: ProductInput) -> float:
+    """Variable rates deducted from selling price: card rate plus ad spend."""
+    return product.payment_rate + product.ad_spend_ratio
+
+
+def product_from_mapping(data: dict) -> ProductInput:
+    """Build a product, refusing Amazon fee fields."""
+    if not isinstance(data, dict):
+        raise ValueError("Each product must be a JSON object.")
+    blocked = [key for key in AMAZON_FIELDS if key in data]
+    if blocked:
+        details = " ".join(AMAZON_FIELDS[key] for key in blocked)
+        raise ValueError(
+            details + " Shopify platform cost is payment processing (payment_rate and payment_fixed_fee)."
+        )
+    for key in ("ad_spend_ratio", "payment_rate", "return_rate"):
+        if key in data and data[key] is not None and float(data[key]) < 0:
+            raise ValueError(f"{key} cannot be negative.")
+    return ProductInput(**data)
 
 
 def calculate_costs(product: ProductInput) -> CostBreakdown:
-    """Calculate cost breakdown"""
-    # Referral Fee
-    referral_rate = get_referral_fee_rate(product.category, product.referral_fee_rate)
-    referral_fee = product.selling_price * referral_rate
-    
-    # Ad cost
-    ad_cost = product.selling_price * product.ad_spend_ratio
-    
-    # Return cost = return rate × (processing fee + product cost loss ratio)
-    return_cost = product.return_rate * (product.return_processing_fee + product.product_cost * 0.5)
-    
+    """Cost breakdown using Shopify payment processing, not a referral fee."""
+    payment_processing = _cents(
+        product.selling_price * product.payment_rate + product.payment_fixed_fee
+    )
+    ad_cost = _cents(product.selling_price * product.ad_spend_ratio)
+    return_cost = _cents(return_cost_amount(product))
     return CostBreakdown(
         selling_price=product.selling_price,
         product_cost=product.product_cost,
         shipping_cost=product.shipping_cost,
-        fba_fulfillment_fee=product.fba_fulfillment_fee,
-        fba_storage_fee=product.fba_storage_fee,
-        referral_fee=round(referral_fee, 2),
-        ad_cost=round(ad_cost, 2),
-        return_cost=round(return_cost, 2),
-        other_fees=product.other_fees
+        fulfillment_fee=product.fulfillment_fee,
+        customer_shipping=product.customer_shipping,
+        payment_processing=payment_processing,
+        ad_cost=ad_cost,
+        return_cost=return_cost,
+        other_fees=product.other_fees,
     )
 
 
 def calculate_break_even(product: ProductInput, costs: CostBreakdown) -> BreakEvenAnalysis:
-    """Calculate break-even point"""
-    # Variable cost (per unit)
-    variable_cost = (
-        product.product_cost +
-        product.shipping_cost +
-        product.fba_fulfillment_fee +
-        product.fba_storage_fee +
-        costs.referral_fee +
-        costs.return_cost +
-        product.other_fees
-    )
-    
-    # Minimum price (cover variable cost + ad spend)
-    # Ad ratio unchanged: min_price - variable_cost - min_price * ad_ratio = 0
-    # min_price * (1 - ad_ratio) = variable_cost
-    if product.ad_spend_ratio < 1:
-        min_price = variable_cost / (1 - product.ad_spend_ratio)
+    """Price at which net profit is zero, after payment processing and ad spend."""
+    denominator = 1 - percent_of_price_rates(product)
+    if denominator <= 0:
+        min_price = None
+        safety_margin = None
+        above_min = None
     else:
-        min_price = variable_cost * 2  # Abnormal case
-    
-    # Break-even units (if fixed costs exist)
+        min_price = _cents(price_independent_cost(product) / denominator)
+        if product.selling_price > 0 and min_price > 0:
+            safety_margin = (product.selling_price - min_price) / product.selling_price
+            above_min = (product.selling_price - min_price) / min_price
+        else:
+            safety_margin = None
+            above_min = None
+
     if product.fixed_costs > 0 and costs.net_profit > 0:
-        break_even_units = int(product.fixed_costs / costs.net_profit) + 1
+        break_even_units = math.ceil(product.fixed_costs / costs.net_profit)
     else:
         break_even_units = 0
-    
-    # Safety margin
-    safety_margin = (product.selling_price - min_price) / product.selling_price if product.selling_price > 0 else 0
-    margin_above_min = (product.selling_price - min_price) / min_price if min_price > 0 else 0
-    
+
     return BreakEvenAnalysis(
-        min_price=round(min_price, 2),
+        min_price=min_price,
         break_even_units=break_even_units,
-        safety_margin=round(safety_margin, 4),
-        current_margin_above_min=round(margin_above_min, 4)
+        safety_margin=None if safety_margin is None else round(safety_margin, 4),
+        current_margin_above_min=None if above_min is None else round(above_min, 4),
     )
 
 
-def calculate_pricing_suggestions(product: ProductInput, target_margins: List[float] = None) -> List[PricingSuggestion]:
-    """Calculate pricing recommendations"""
+def calculate_pricing_suggestions(
+    product: ProductInput, target_margins: Optional[List[float]] = None
+) -> List[PricingSuggestion]:
+    """Prices that hit target net margins after payment processing and ads."""
     if target_margins is None:
         target_margins = [0.15, 0.20, 0.25, 0.30]
-    
+
+    independent = price_independent_cost(product)
     suggestions = []
-    
-    # Base cost (excluding Referral Fee and ad cost as they're % of price)
-    base_cost = (
-        product.product_cost +
-        product.shipping_cost +
-        product.fba_fulfillment_fee +
-        product.fba_storage_fee +
-        product.other_fees +
-        product.return_rate * product.return_processing_fee
-    )
-    
-    referral_rate = get_referral_fee_rate(product.category, product.referral_fee_rate)
-    
     for target_margin in target_margins:
-        # Target: net_profit / selling_price = target_margin
-        # net_profit = selling_price - base_cost - selling_price * referral_rate - selling_price * ad_ratio
-        # selling_price * target_margin = selling_price - base_cost - selling_price * (referral_rate + ad_ratio)
-        # selling_price * (target_margin + referral_rate + ad_ratio - 1) = -base_cost
-        # selling_price = base_cost / (1 - target_margin - referral_rate - ad_ratio)
-        
-        denominator = 1 - target_margin - referral_rate - product.ad_spend_ratio
-        if denominator > 0:
-            suggested_price = base_cost / denominator
-            profit_per_unit = suggested_price * target_margin
-            
-            suggestions.append(PricingSuggestion(
-                target_margin=target_margin,
-                suggested_price=round(suggested_price, 2),
-                profit_per_unit=round(profit_per_unit, 2)
-            ))
-    
+        denominator = 1 - target_margin - percent_of_price_rates(product)
+        if denominator <= 0:
+            continue
+        suggested_price = _cents(independent / denominator)
+        suggestions.append(PricingSuggestion(
+            target_margin=target_margin,
+            suggested_price=suggested_price,
+            profit_per_unit=_cents(suggested_price * target_margin),
+        ))
     return suggestions
 
 
 def evaluate_profit_status(net_margin: float) -> ProfitStatus:
-    """Evaluate profit status"""
     if net_margin < 0:
         return ProfitStatus.LOSS
-    elif net_margin < PROFIT_THRESHOLDS["warning"]:
+    if net_margin < PROFIT_THRESHOLDS["warning"]:
         return ProfitStatus.DANGER
-    elif net_margin < PROFIT_THRESHOLDS["healthy"]:
+    if net_margin < PROFIT_THRESHOLDS["healthy"]:
         return ProfitStatus.WARNING
-    else:
-        return ProfitStatus.HEALTHY
+    return ProfitStatus.HEALTHY
 
 
-def analyze_product(product: ProductInput, target_margins: List[float] = None) -> AnalysisResult:
-    """Analyze single product"""
+def analyze_product(
+    product: ProductInput, target_margins: Optional[List[float]] = None
+) -> AnalysisResult:
     costs = calculate_costs(product)
-    break_even = calculate_break_even(product, costs)
-    pricing = calculate_pricing_suggestions(product, target_margins)
     status = evaluate_profit_status(costs.net_margin)
-    
-    # Generate summary
     status_text = {
-        ProfitStatus.HEALTHY: "✅ Healthy",
-        ProfitStatus.WARNING: "⚠️ Warning",
-        ProfitStatus.DANGER: "🔴 Danger",
-        ProfitStatus.LOSS: "💀 Loss",
+        ProfitStatus.HEALTHY: "Healthy",
+        ProfitStatus.WARNING: "Warning",
+        ProfitStatus.DANGER: "Danger",
+        ProfitStatus.LOSS: "Loss",
     }
-    summary = f"{status_text[status]} | Net Margin {costs.net_margin*100:.1f}% | Profit/Unit ${costs.net_profit:.2f}"
-    
+    summary = (
+        f"{status_text[status]} | Net Margin {costs.net_margin * 100:.1f}% | "
+        f"Profit/Unit ${costs.net_profit:.2f}"
+    )
     return AnalysisResult(
         product=product,
         cost_breakdown=costs,
-        break_even=break_even,
-        pricing_suggestions=pricing,
+        break_even=calculate_break_even(product, costs),
+        pricing_suggestions=calculate_pricing_suggestions(product, target_margins),
         status=status,
-        summary=summary
+        summary=summary,
     )
 
 
-def analyze_batch(products: List[ProductInput], target_margins: List[float] = None) -> List[AnalysisResult]:
-    """Batch analysis"""
-    return [analyze_product(p, target_margins) for p in products]
+def analyze_batch(
+    products: List[ProductInput], target_margins: Optional[List[float]] = None
+) -> List[AnalysisResult]:
+    return [analyze_product(product, target_margins) for product in products]
 
 
-# ============================================================
-# Output Formatting
-# ============================================================
+def _money_line(label: str, amount: float, selling_price: float, deduct: bool) -> str:
+    pct = (amount / selling_price * 100) if selling_price else 0.0
+    if deduct or amount < 0:
+        amount_txt = f"-${abs(amount):.2f}"
+    else:
+        amount_txt = f"${amount:.2f}"
+    return f"{label:<22}{amount_txt:>10}{pct:7.1f}%"
+
+
+def _shown(amount: float) -> bool:
+    return abs(amount) >= 0.005
+
 
 def format_cost_breakdown(costs: CostBreakdown) -> str:
-    """Format cost breakdown"""
-    def pct(val):
-        return f"{val/costs.selling_price*100:.1f}%" if costs.selling_price > 0 else "0%"
-    
-    lines = [
-        f"Selling Price         ${costs.selling_price:.2f}   100%",
-        "─" * 40,
-        f"Product Cost          -${costs.product_cost:.2f}    {pct(costs.product_cost)}",
-        f"Inbound Shipping      -${costs.shipping_cost:.2f}    {pct(costs.shipping_cost)}",
-        f"FBA Fulfillment       -${costs.fba_fulfillment_fee:.2f}    {pct(costs.fba_fulfillment_fee)}",
-        f"FBA Storage           -${costs.fba_storage_fee:.2f}    {pct(costs.fba_storage_fee)}",
-        f"Referral Fee          -${costs.referral_fee:.2f}    {pct(costs.referral_fee)}",
-        f"Advertising           -${costs.ad_cost:.2f}    {pct(costs.ad_cost)}",
-        f"Returns               -${costs.return_cost:.2f}    {pct(costs.return_cost)}",
-        f"Other Fees            -${costs.other_fees:.2f}    {pct(costs.other_fees)}",
-        "─" * 40,
-        f"Total Cost            ${costs.total_cost:.2f}    {pct(costs.total_cost)}",
-        f"Net Profit            ${costs.net_profit:.2f}    {costs.net_margin*100:.1f}%",
+    """Cost lines for the report. Zero optional costs are omitted; payment processing is always shown."""
+    rows = [
+        ("Product Cost", costs.product_cost, True, True),
+        ("Inbound Shipping", costs.shipping_cost, True, False),
+        ("3PL Fulfillment", costs.fulfillment_fee, True, False),
+        ("Payment Processing", costs.payment_processing, True, True),
+        ("Advertising", costs.ad_cost, True, True),
+        ("Returns", costs.return_cost, True, False),
+        ("Customer Shipping", costs.customer_shipping, True, False),
+        ("Other Fees", costs.other_fees, True, False),
     ]
+    lines = [
+        _money_line("Selling Price", costs.selling_price, costs.selling_price, deduct=False),
+        "─" * 40,
+    ]
+    for label, amount, deduct, always in rows:
+        if always or _shown(amount):
+            lines.append(_money_line(label, amount, costs.selling_price, deduct))
+    lines.extend([
+        "─" * 40,
+        _money_line("Total Cost", costs.total_cost, costs.selling_price, deduct=False),
+        _money_line("Gross Profit", costs.gross_profit, costs.selling_price, deduct=False),
+        _money_line("Net Profit", costs.net_profit, costs.selling_price, deduct=False),
+        "",
+        f"💡 Max Affordable CAC: ${costs.max_affordable_cac:.2f}",
+    ])
     return "\n".join(lines)
 
 
+def format_fee_note(product: ProductInput, costs: CostBreakdown) -> str:
+    rate = format_percent(product.payment_rate)
+    if _uses_shopify_payments_default(product):
+        basis = f"Shopify Payments {rate} + ${product.payment_fixed_fee:.2f}"
+    else:
+        basis = f"payment processing {rate} + ${product.payment_fixed_fee:.2f}"
+    return (
+        "No percent-of-sale marketplace commission is applied. "
+        f"Platform cost is payment processing only: {basis} = ${costs.payment_processing:.2f}."
+    )
+
+
+def format_ltv(product: ProductInput, costs: CostBreakdown) -> str:
+    if product.customer_ltv is None:
+        return ""
+    if costs.ad_cost <= 0:
+        return (
+            f"LTV/CAC: n/a (customer LTV ${product.customer_ltv:.2f}, "
+            "no advertising spend on this order)"
+        )
+    ratio = product.customer_ltv / costs.ad_cost
+    return (
+        f"LTV/CAC: {ratio:.2f} "
+        f"(customer LTV ${product.customer_ltv:.2f} / CAC ${costs.ad_cost:.2f})"
+    )
+
+
 def format_break_even(be: BreakEvenAnalysis, current_price: float) -> str:
-    """Format break-even analysis"""
-    lines = [
-        f"Break-even Price: ${be.min_price:.2f}",
-        f"├── Below this price = Loss",
-        f"",
-        f"Current Price: ${current_price:.2f}",
-        f"├── {be.current_margin_above_min*100:.1f}% above break-even",
-        f"",
-        f"Safety Margin: {be.safety_margin*100:.1f}%",
-        f"├── Room for price reduction",
-    ]
+    if be.min_price is None:
+        lines = [
+            "Break-even Price: n/a",
+            "├── Payment rate plus ad spend ratio is at least 100%",
+        ]
+    else:
+        lines = [
+            f"Break-even Price: ${be.min_price:.2f}",
+            "├── Below this price = Loss",
+            "",
+            f"Current Price: ${current_price:.2f}",
+        ]
+        if be.current_margin_above_min is not None:
+            lines.append(f"├── {be.current_margin_above_min * 100:.1f}% above break-even")
+        lines.append("")
+        if be.safety_margin is not None:
+            lines.append(f"Safety Margin: {be.safety_margin * 100:.1f}%")
+            lines.append("├── Room for price reduction")
     if be.break_even_units > 0:
         lines.extend([
-            f"",
+            "",
             f"Break-even Units: {be.break_even_units}",
-            f"├── Units needed to cover fixed costs",
+            "├── Units needed to cover fixed costs",
         ])
     return "\n".join(lines)
 
 
-def format_pricing_suggestions(suggestions: List[PricingSuggestion], current_price: float, current_margin: float) -> str:
-    """Format pricing recommendations"""
+def format_pricing_suggestions(
+    suggestions: List[PricingSuggestion], current_price: float, current_margin: float
+) -> str:
     lines = [
         "| Target Margin | Recommended Price | Profit/Unit |",
         "|---------------|-------------------|-------------|",
     ]
-    for s in suggestions:
-        lines.append(f"| {s.target_margin*100:.0f}% | ${s.suggested_price:.2f} | ${s.profit_per_unit:.2f} |")
-    
-    lines.append(f"\nCurrent Price ${current_price:.2f} → Net Margin {current_margin*100:.1f}%")
+    if not suggestions:
+        lines.append("| n/a | n/a | n/a |")
+    for suggestion in suggestions:
+        lines.append(
+            f"| {suggestion.target_margin * 100:.0f}% | "
+            f"${suggestion.suggested_price:.2f} | ${suggestion.profit_per_unit:.2f} |"
+        )
+    lines.append(f"\nCurrent Price ${current_price:.2f} → Net Margin {current_margin * 100:.1f}%")
     return "\n".join(lines)
 
 
 def format_full_report(result: AnalysisResult) -> str:
-    """Generate full report"""
     status_icons = {
         ProfitStatus.HEALTHY: "✅",
         ProfitStatus.WARNING: "⚠️",
         ProfitStatus.DANGER: "🔴",
         ProfitStatus.LOSS: "💀",
     }
-    
-    report = f"""
-💰 **Amazon Profit Analysis Report**
+    costs = result.cost_breakdown
+    ltv = format_ltv(result.product, costs)
+    ltv_block = f"\n{ltv}\n" if ltv else ""
+    return f"""
+💰 **Shopify/DTC Profit Analysis Report**
 
 **Product**: {result.product.name} ({result.product.sku})
 **Status**: {status_icons[result.status]} {result.summary}
@@ -415,9 +461,11 @@ def format_full_report(result: AnalysisResult) -> str:
 📊 **Cost Breakdown**
 
 ```
-{format_cost_breakdown(result.cost_breakdown)}
+{format_cost_breakdown(costs)}
 ```
 
+{format_fee_note(result.product, costs)}
+{ltv_block}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 📈 **Break-Even Analysis**
@@ -428,118 +476,111 @@ def format_full_report(result: AnalysisResult) -> str:
 
 💡 **Pricing Recommendations**
 
-{format_pricing_suggestions(result.pricing_suggestions, result.product.selling_price, result.cost_breakdown.net_margin)}
-
+{format_pricing_suggestions(result.pricing_suggestions, result.product.selling_price, costs.net_margin)}
 """
-    return report
 
 
 def format_batch_summary(results: List[AnalysisResult]) -> str:
-    """Format batch analysis summary"""
     status_icons = {
         ProfitStatus.HEALTHY: "✅",
         ProfitStatus.WARNING: "⚠️",
         ProfitStatus.DANGER: "🔴",
         ProfitStatus.LOSS: "💀",
     }
-    
     lines = [
-        "📊 **Batch Analysis Summary**",
+        "📊 **Shopify/DTC Batch Analysis Summary**",
         "",
         "| SKU | Price | Total Cost | Net Profit | Margin | Status |",
         "|-----|-------|------------|------------|--------|--------|",
     ]
-    
-    total_profit = 0
-    for r in results:
-        c = r.cost_breakdown
-        icon = status_icons[r.status]
-        lines.append(f"| {r.product.sku} | ${c.selling_price:.2f} | ${c.total_cost:.2f} | ${c.net_profit:.2f} | {c.net_margin*100:.1f}% | {icon} |")
-        total_profit += c.net_profit
-    
-    lines.append("")
-    lines.append(f"**Total**: {len(results)} SKUs | Avg Profit/Unit ${total_profit/len(results):.2f}")
-    
-    # Statistics
-    healthy = sum(1 for r in results if r.status == ProfitStatus.HEALTHY)
-    warning = sum(1 for r in results if r.status == ProfitStatus.WARNING)
-    danger = sum(1 for r in results if r.status == ProfitStatus.DANGER)
-    loss = sum(1 for r in results if r.status == ProfitStatus.LOSS)
-    
-    lines.append(f"**Status Distribution**: ✅ {healthy} | ⚠️ {warning} | 🔴 {danger} | 💀 {loss}")
-    
+    total_profit = 0.0
+    for result in results:
+        costs = result.cost_breakdown
+        icon = status_icons[result.status]
+        lines.append(
+            f"| {result.product.sku} | ${costs.selling_price:.2f} | "
+            f"${costs.total_cost:.2f} | ${costs.net_profit:.2f} | "
+            f"{costs.net_margin * 100:.1f}% | {icon} |"
+        )
+        total_profit += costs.net_profit
+    average = total_profit / len(results) if results else 0.0
+    lines.extend([
+        "",
+        f"**Total**: {len(results)} SKUs | Avg Profit/Unit ${average:.2f}",
+    ])
+    counts = {status: sum(1 for result in results if result.status == status) for status in ProfitStatus}
+    lines.append(
+        "**Status Distribution**: "
+        f"✅ {counts[ProfitStatus.HEALTHY]} | "
+        f"⚠️ {counts[ProfitStatus.WARNING]} | "
+        f"🔴 {counts[ProfitStatus.DANGER]} | "
+        f"💀 {counts[ProfitStatus.LOSS]}"
+    )
     return "\n".join(lines)
 
 
-# ============================================================
-# CSV Batch Processing
-# ============================================================
-
 def parse_csv(csv_content: str) -> List[ProductInput]:
-    """Parse CSV content"""
-    products = []
-    reader = csv.DictReader(csv_content.strip().split('\n'))
-    
-    for row in reader:
-        product = ProductInput(
-            sku=row.get('sku', 'SKU'),
-            name=row.get('name', 'Product'),
-            selling_price=float(row.get('selling_price', 0)),
-            product_cost=float(row.get('product_cost', 0)),
-            shipping_cost=float(row.get('shipping_cost', 0)),
-            fba_fulfillment_fee=float(row.get('fba_fee', 0)),
-            fba_storage_fee=float(row.get('storage_fee', 0)),
-            ad_spend_ratio=float(row.get('ad_ratio', 0)),
-            return_rate=float(row.get('return_rate', 0)),
-            return_processing_fee=float(row.get('return_fee', 0)),
-            other_fees=float(row.get('other_fees', 0)),
-            category=row.get('category', 'default'),
+    """Parse Shopify cost columns. Amazon referral and FBA columns are rejected."""
+    reader = csv.DictReader(csv_content.strip().split("\n"))
+    blocked = AMAZON_CSV_COLUMNS.intersection(reader.fieldnames or [])
+    if blocked:
+        names = ", ".join(sorted(blocked))
+        raise ValueError(
+            f"CSV column(s) {names} belong to the Amazon fee model and are not Shopify inputs. "
+            "Use fulfillment_fee for 3PL and payment_rate / payment_fixed_fee for payment processing."
         )
-        products.append(product)
-    
+
+    def num(row: dict, key: str, default: float) -> float:
+        raw = row.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        return float(raw)
+
+    products = []
+    for row in reader:
+        ltv_raw = row.get("customer_ltv")
+        customer_ltv = float(ltv_raw) if ltv_raw not in (None, "") else None
+        products.append(ProductInput(
+            sku=row.get("sku") or "SKU",
+            name=row.get("name") or "Product",
+            selling_price=num(row, "selling_price", 0.0),
+            product_cost=num(row, "product_cost", 0.0),
+            shipping_cost=num(row, "shipping_cost", 0.0),
+            fulfillment_fee=num(row, "fulfillment_fee", 0.0),
+            customer_shipping=num(row, "customer_shipping", 0.0),
+            ad_spend_ratio=num(row, "ad_spend_ratio", num(row, "ad_ratio", 0.0)),
+            return_rate=num(row, "return_rate", 0.0),
+            return_processing_fee=num(row, "return_processing_fee", num(row, "return_fee", 0.0)),
+            other_fees=num(row, "other_fees", 0.0),
+            payment_rate=num(row, "payment_rate", SHOPIFY_PAYMENTS_RATE),
+            payment_fixed_fee=num(row, "payment_fixed_fee", SHOPIFY_PAYMENTS_FIXED),
+            customer_ltv=customer_ltv,
+            fixed_costs=num(row, "fixed_costs", 0.0),
+        ))
     return products
 
 
-# ============================================================
-# CLI Entry Point
-# ============================================================
-
 def main():
-    """Command line entry"""
-    # Default test data
-    test_product = ProductInput(
-        sku="TEST001",
-        name="Kitchen Gadget",
-        selling_price=29.99,
-        product_cost=6.00,
-        shipping_cost=1.50,
-        fba_fulfillment_fee=5.50,
-        fba_storage_fee=0.30,
-        ad_spend_ratio=0.10,
-        return_rate=0.03,
-        return_processing_fee=2.00,
-        other_fees=0.50,
-        category="kitchen",
-    )
-    
-    # If JSON input provided
+    """CLI entry. With no arguments, runs the example documented in SKILL.md."""
     if len(sys.argv) > 1:
         try:
-            input_data = json.loads(sys.argv[1])
-            if isinstance(input_data, list):
-                # Batch mode
-                products = [ProductInput(**p) for p in input_data]
-                results = analyze_batch(products)
-                print(format_batch_summary(results))
-                return
-            else:
-                test_product = ProductInput(**input_data)
-        except Exception as e:
-            print(f"Error: {e}")
+            payload = json.loads(sys.argv[1])
+        except json.JSONDecodeError as exc:
+            print(f"Error: invalid JSON ({exc})")
             sys.exit(1)
-    
-    # Single product analysis
-    result = analyze_product(test_product)
+    else:
+        payload = DOCUMENTED_EXAMPLE
+
+    try:
+        if isinstance(payload, list):
+            results = analyze_batch([product_from_mapping(item) for item in payload])
+            print(format_batch_summary(results))
+            return
+        result = analyze_product(product_from_mapping(payload))
+    except (TypeError, ValueError) as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
     print(format_full_report(result))
 
 
