@@ -1,6 +1,6 @@
 ---
 name: profit-margin-calculator-shopify
-version: 1.0.0
+version: 1.0.1
 description: "Shopify/DTC profit margin calculator for sellers. Calculate cost breakdowns including ad spend, CAC, payment processing fees, and 3PL costs. Includes LTV/CAC analysis and DTC-specific benchmarks. No API key required."
 metadata: {"nexscope":{"emoji":"💰","category":"ecommerce"}}
 ---
@@ -51,23 +51,31 @@ python3 scripts/calculator.py
 python3 scripts/calculator.py '{"selling_price": 49.99, "ad_spend_ratio": 0.20, "product_cost": 12}'
 ```
 
+Both commands analyze the same sample order. Payment processing defaults to Shopify Payments at 2.9% + $0.30. This calculator does not charge a percent-of-sale marketplace commission. Optional JSON fields: `fulfillment_fee` (3PL per order), `shipping_cost` (inbound freight), `customer_shipping` (shipping the store pays), `return_rate`, `return_processing_fee`, `other_fees`, `payment_rate`, `payment_fixed_fee`, `customer_ltv`, and `fixed_costs`.
+
 ## Output Example
 
 ```
 💰 **Shopify/DTC Profit Analysis Report**
 
-Selling Price         $49.99   100.0%
+Selling Price             $49.99  100.0%
 ────────────────────────────────────────
-Product Cost          -$12.00    24.0%
-3PL Fulfillment       -$4.50     9.0%
-Payment Processing    -$1.75     3.5%
-Advertising           -$10.00    20.0%  ⬅️ Main cost
-...
+Product Cost             -$12.00   24.0%
+Payment Processing        -$1.75    3.5%
+Advertising              -$10.00   20.0%
 ────────────────────────────────────────
-Net Profit            $18.59    37.2%
+Total Cost                $23.75   47.5%
+Gross Profit              $37.99   76.0%
+Net Profit                $26.24   52.5%
 
-💡 Max Affordable CAC: $10.00
+💡 Max Affordable CAC: $36.24
 ```
+
+No percent-of-sale marketplace commission is applied. Platform cost is payment processing only: Shopify Payments 2.9% + $0.30 = $1.75.
+
+Gross profit is the selling price minus product cost, inbound shipping, 3PL fulfillment, and store-paid shipping. Net profit also subtracts payment processing, advertising, returns, and other fees. Max affordable CAC is net profit plus advertising: the most this order can spend on acquisition and still break even. Pass `customer_ltv` to add an LTV/CAC ratio. Pass `fulfillment_fee` to include 3PL; that sample leaves it at zero, so the report does not invent a fulfillment charge.
+
+From this directory, `python3 tests/test_documented_example.py` checks that the command above still prints this report.
 
 ## DTC Golden Ratios
 
