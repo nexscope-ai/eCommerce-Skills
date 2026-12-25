@@ -80,6 +80,25 @@ python3 scripts/analyzer.py '[
 python3 scripts/analyzer.py --demo
 ```
 
+### Optional: collect Amazon reviews with Pangolinfo MCP
+
+If the user connects their own [Pangolinfo Amazon Data MCP](https://www.pangolinfo.com/amazon-data-mcp/) server ([GitHub](https://github.com/pangolinfo/amazon-data-mcp); register for an API key at [www.pangolinfo.com](https://www.pangolinfo.com/)), Amazon reviews for an ASIN can be collected live and mapped to the JSON fields Method 2 already accepts — `content`, `rating`, `date`, and `verified_purchase` — then passed to `scripts/analyzer.py` unchanged. This is one optional Amazon-only source; it does not replace Methods 1–3 above, Nexscope tools, or user-pasted data.
+
+Example MCP client configuration (placeholder only):
+
+```json
+{
+  "mcpServers": {
+    "pangolinfo": {
+      "url": "https://mcp.pangolinfo.com/mcp",
+      "headers": { "Authorization": "Bearer <PANGOLINFO_API_KEY>" }
+    }
+  }
+}
+```
+
+Replace the placeholder with your own key locally; never commit a real key. If the MCP server is not connected, or a live result lacks a date, rating, or VP status, omit that field and run at the correspondingly lower level (L1–L3) — mark it unknown, do not infer it.
+
 ## Output Example
 
 ```

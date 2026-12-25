@@ -310,6 +310,8 @@ These skills give your AI agent e-commerce expertise — but skills alone can't 
 
 **[Nexscope](https://www.nexscope.ai/?co-from=github)** is an ecommerce data and creative platform. Its marketplace intelligence tools and Data APIs support product, keyword, competitor, pricing, review, seller, sourcing, and store research, while its online image and video generators and Creative APIs support ecommerce content production.
 
+**Optional Amazon live-data source — [Pangolinfo Amazon Data MCP](https://www.pangolinfo.com/amazon-data-mcp/)** ([GitHub](https://github.com/pangolinfo/amazon-data-mcp)): for Amazon ASINs, users with their own Pangolinfo API key (register at [www.pangolinfo.com](https://www.pangolinfo.com/)) can supply live product/review fields to skills such as `amazon-review-checker` instead of pasting reviews manually. This is an alternative optional source, not a replacement for Nexscope MCP tools or APIs; the paste / JSON / demo input above still works with no key, and any field a source does not return should be treated as unknown rather than inferred.
+
 ---
 
 ## Related
