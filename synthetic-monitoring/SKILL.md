@@ -1,4 +1,6 @@
 ---
+name: synthetic-monitoring
+description: "AI-powered synthetic monitoring skill for e-commerce websites. Designs automated user journey tests for add-to-cart, checkout, and payment flows with alerting rules and performance baselines. Use when the user asks about synthetic monitoring."
 nexscope:
   name: "Synthetic Monitoring"
   category: "Monitoring & Alerts"
