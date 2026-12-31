@@ -130,11 +130,11 @@ class ReviewParser:
             return []
     
     @staticmethod
-    def parse_csv(text: str) -> List[Review]:
-        """Parse CSV"""
+    def parse_csv(text: str, *, delimiter: str = ',') -> List[Review]:
+        """Parse delimited reviews using the original field separator."""
         reviews = []
         try:
-            reader = csv.DictReader(StringIO(text))
+            reader = csv.DictReader(StringIO(text), delimiter=delimiter)
             for row in reader:
                 # TryMultipleField name
                 content = (
@@ -190,9 +190,7 @@ class ReviewParser:
     @staticmethod
     def parse_tsv(text: str) -> List[Review]:
         """Parse TSV"""
-        # Convert to CSV FormatProcess
-        csv_text = text.replace('\t', ',')
-        return ReviewParser.parse_csv(csv_text)
+        return ReviewParser.parse_csv(text, delimiter='\t')
     
     @staticmethod
     def parse_markdown(text: str) -> List[Review]:
