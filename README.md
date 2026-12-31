@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[**Official Website · nexscope.ai ↗**](https://www.nexscope.ai/?co-from=github&utm_source=github&utm_medium=referral&utm_campaign=ecommerce-skills&utm_content=official_website_text)
+<a href="https://www.nexscope.ai/?co-from=github&amp;utm_source=github&amp;utm_medium=referral&amp;utm_campaign=ecommerce-skills&amp;utm_content=official_website_button"><img src="./.github/visit-nexscope.svg" width="232" height="48" alt="Visit Nexscope.ai"></a>
 
 # E-Commerce Skills by Nexscope
 

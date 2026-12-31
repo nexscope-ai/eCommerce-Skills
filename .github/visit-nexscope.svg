@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="232" height="48" viewBox="0 0 232 48" role="img" aria-labelledby="title">
+  <title id="title">Visit Nexscope.ai</title>
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#354DDD"/>
+      <stop offset="1" stop-color="#7229D9"/>
+    </linearGradient>
+  </defs>
+  <rect width="232" height="48" rx="12" fill="url(#brand)"/>
+  <text x="102" y="30" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="white">Visit Nexscope.ai</text>
+  <path d="M187 30l12-12m-11 0h11v11" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
