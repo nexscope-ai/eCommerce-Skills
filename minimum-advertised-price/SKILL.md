@@ -1,4 +1,6 @@
 ---
+name: minimum-advertised-price
+description: "AI-powered MAP (Minimum Advertised Price) policy and enforcement skill. Helps brands create MAP policies, monitor violations across channels, manage dealer compliance, and design enforcement workflows. Use when the user asks about minimum advertised price."
 nexscope:
   name: "Minimum Advertised Price"
   category: "Pricing & Profitability"
